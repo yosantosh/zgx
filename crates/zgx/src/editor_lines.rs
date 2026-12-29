@@ -1,0 +1,1785 @@
+//! A long text's layout as its lines: an editor holding a file of 100,000
+//! lines shapes the few in view, not the file. Lines are shaped when asked
+//! for (a caret, a hit, a line shown) and kept by their text, so an edit
+//! reshapes the line it changed and no other; where each line starts is an
+//! index of offsets, a few bytes a line. Unwrapped, every line is a row
+//! high; wrapped, a line's height is estimated from its length until it is
+//! shaped, then corrected.
+//!
+//! Each hard line is laid out on its own, as a shaper lays out each of a
+//! text's paragraphs, so carets, hits and selections are those of the
+//! whole text's layout.
+use crate::{
+    scene::Rect,
+    text::Text,
+    text_layout::{TextAffinity, TextLayout, TextPosition},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ops::Range,
+    rc::Rc,
+    sync::Arc,
+};
+
+/// Shapes one line, wrapped at a width if given (`Scene::line_shaper`).
+pub(crate) type LineShaper = Rc<dyn Fn(&str, Option<f32>) -> Box<dyn TextLayout>>;
+/// Shapes a styled line (`Scene::rich_line_shaper`).
+pub(crate) type RichLineShaper =
+    Rc<dyn Fn(&crate::rich_text::RichText, Option<f32>) -> Box<dyn TextLayout>>;
+
+/// A line's colours: byte ranges of the line, each with the colour its
+/// text shows in (the rest, the editor's).
+pub type LineColors = Vec<(Range<usize>, crate::scene::Color)>;
+/// Colours a line of code (`EditorHandle::set_highlighter`), given what the
+/// line before it left open (`0` before the first: a block comment or a
+/// string running on are other numbers, the highlighter's own): its colours
+/// and what it leaves the next line. It is asked for the lines that show
+/// (and those above them, once, for what they leave), and again only for a
+/// line that changes, or whose line before leaves another state; so it
+/// must depend on nothing but its arguments.
+pub type Highlighter = Rc<dyn Fn(&str, u32) -> (LineColors, u32)>;
+
+/// How a range of a line shows (`SpanHighlighter`). Where spans overlap,
+/// each of colour, weight and background is the first's (by start) that
+/// sets it, and the flags are any's: a code span inside bold text keeps the
+/// bold weight and shows its own colour.
+///
+/// Built from its default (or a colour) with its methods, so styles added
+/// later leave the code that builds these as it is:
+/// `SpanStyle::default().weight(600).italic()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct SpanStyle {
+    /// Its text's colour (none: the editor's).
+    pub color: Option<crate::scene::Color>,
+    /// Its font weight (`600`): shaped so, so carets and hits follow it.
+    pub weight: Option<u16>,
+    /// Italic: shaped so.
+    pub italic: bool,
+    /// A line through it.
+    pub strike: bool,
+    /// A wash behind it (inline code).
+    pub background: Option<crate::scene::Color>,
+    /// A line under it (a link).
+    pub underline: bool,
+    /// Its look beyond these, which few spans have (a mention's, an
+    /// equation's): its place in its editor's looks (`SpanLook`), from 1.
+    /// Four bytes, so a plain span pays for no more.
+    pub(crate) look: Option<std::num::NonZeroU32>,
+}
+impl From<crate::scene::Color> for SpanStyle {
+    fn from(color: crate::scene::Color) -> Self {
+        Self {
+            color: Some(color),
+            ..Self::default()
+        }
+    }
+}
+impl SpanStyle {
+    /// Its text in `color`.
+    pub const fn color(mut self, color: crate::scene::Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+    /// Its text in font weight `weight` (`600`).
+    pub const fn weight(mut self, weight: u16) -> Self {
+        self.weight = Some(weight);
+        self
+    }
+    /// Its text italic.
+    pub const fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+    /// A line through its text.
+    pub const fn strike(mut self) -> Self {
+        self.strike = true;
+        self
+    }
+    /// A wash of `color` behind its text (inline code).
+    pub const fn background(mut self, color: crate::scene::Color) -> Self {
+        self.background = Some(color);
+        self
+    }
+    /// A line under its text.
+    pub const fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+    /// Its text shown as picture `id` (`EditorHandle::inline_svg`): each
+    /// U+FFFC character in it that picture's box, or other text one box.
+    #[doc(hidden)]
+    pub const fn inline_svg(mut self, id: std::num::NonZeroU32) -> Self {
+        self.look = Some(id);
+        self
+    }
+    fn merge(&mut self, style: &SpanStyle) {
+        self.color = self.color.or(style.color);
+        self.weight = self.weight.or(style.weight);
+        self.italic |= style.italic;
+        self.strike |= style.strike;
+        self.background = self.background.or(style.background);
+        self.underline |= style.underline;
+        self.look = self.look.or(style.look);
+    }
+    /// Whether it only colours its text.
+    fn colors_only(&self) -> bool {
+        self.weight.is_none()
+            && !self.italic
+            && !self.strike
+            && self.background.is_none()
+            && !self.underline
+            && self.look.is_none()
+    }
+    /// Whether it changes how its text is shaped (and so its width): a
+    /// look may (its lead, its picture).
+    fn shapes(&self) -> bool {
+        self.weight.is_some() || self.italic || self.look.is_some()
+    }
+}
+/// A span's look beyond its `SpanStyle`, which few spans have: kept once in
+/// its editor's looks (`LineCache::look`), which a span names
+/// (`SpanStyle::look`), so the spans of plain text stay small.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpanLook {
+    /// Its underline's colour, its thickness then the font's (a
+    /// mention's): an underline with neither this nor an offset is one
+    /// point thick in the text's colour.
+    pub(crate) underline_color: Option<crate::scene::Color>,
+    /// How far below the baseline its underline sits, in points.
+    pub(crate) underline_offset: Option<f32>,
+    /// Room before its text only, in points: where an atom's leading icon
+    /// and left padding draw (`AtomStyle::icon`, `AtomStyle::padding`).
+    pub(crate) lead: Option<f32>,
+    /// Room after its text only, in points: an atom's right padding.
+    pub(crate) trail: Option<f32>,
+    /// Its text shown as a picture (an equation, an atom's): over U+FFFC
+    /// characters, each one that picture's box; over other text, the span's
+    /// text one box, its text kept for copy and search.
+    pub(crate) picture: Option<Picture>,
+}
+impl SpanLook {
+    /// Whether it adds nothing.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.underline_color.is_none()
+            && self.underline_offset.is_none()
+            && self.lead.is_none()
+            && self.trail.is_none()
+            && self.picture.is_none()
+    }
+    /// Whether it is `other` (the same picture, not an equal one).
+    fn same(&self, other: &SpanLook) -> bool {
+        self.underline_color == other.underline_color
+            && self.underline_offset == other.underline_offset
+            && self.lead == other.lead
+            && self.trail == other.trail
+            && match (&self.picture, &other.picture) {
+                (Some((a, at)), Some((b, bt))) => std::sync::Arc::ptr_eq(a, b) && at == bt,
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+/// A line's styled ranges: byte ranges of the line, each with how it shows.
+pub type LineSpans = Vec<(Range<usize>, SpanStyle)>;
+/// A `Highlighter` that styles its ranges (`SpanStyle`) beyond colouring
+/// them: weight and italics (which its lines are shaped with, so carets,
+/// hits and wrapping follow them), strikes and washes behind the text.
+pub type SpanHighlighter = Rc<dyn Fn(&str, u32) -> (LineSpans, u32)>;
+/// A colouring highlighter as one of spans.
+pub(crate) fn span_highlighter(highlighter: Highlighter) -> SpanHighlighter {
+    Rc::new(move |line, before| {
+        let (colors, leaves) = highlighter(line, before);
+        let spans = colors
+            .into_iter()
+            .map(|(range, color)| (range, SpanStyle::from(color)))
+            .collect();
+        (spans, leaves)
+    })
+}
+
+/// `byte` within `text`, on a UTF-8 character boundary at or before it.
+#[inline]
+fn floor_char_boundary(text: &str, byte: usize) -> usize {
+    let mut at = byte.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+/// `range` clamped to `line` on UTF-8 character boundaries; `None` if empty.
+#[inline]
+fn clamp_span_range(line: &str, range: Range<usize>) -> Option<Range<usize>> {
+    if range.start >= range.end || range.start >= line.len() {
+        return None;
+    }
+    let start = floor_char_boundary(line, range.start);
+    let end = floor_char_boundary(line, range.end);
+    (start < end).then_some(start..end)
+}
+
+/// The atoms' spans (`atoms`, over the whole text by start) a line over
+/// `line` holds, in its own bytes, before the highlighter's `colors` (so an
+/// atom's style wins where both set something), by start.
+#[inline(never)]
+fn atoms_on_line(
+    atoms: &LineSpans,
+    line: Range<usize>,
+    line_text: &str,
+    colors: Option<Rc<LineSpans>>,
+) -> Option<Rc<LineSpans>> {
+    let first = atoms.partition_point(|(range, _)| range.end <= line.start);
+    let mut spans: LineSpans = atoms[first..]
+        .iter()
+        .take_while(|(range, _)| range.start < line.end)
+        .filter(|(range, _)| range.end > line.start)
+        .filter_map(|(range, style)| {
+            let start = range.start.max(line.start) - line.start;
+            let end = range.end.min(line.end) - line.start;
+            Some((clamp_span_range(line_text, start..end)?, *style))
+        })
+        .collect();
+    if spans.is_empty() {
+        return colors;
+    }
+    if let Some(colors) = colors {
+        spans.extend(colors.iter().cloned());
+        // Stable: at one start, the atom's first.
+        spans.sort_by_key(|(range, _)| range.start);
+    }
+    Some(Rc::new(spans))
+}
+/// `line`'s runs as `spans` (in order by start, on its character
+/// boundaries) style them, overlapping spans merged: each run's range, and
+/// its style (`None` for the editor's own).
+fn runs(line: &str, spans: &LineSpans) -> Vec<(Range<usize>, Option<SpanStyle>)> {
+    // Apart (a code highlighter's tokens): each span a run, as they are.
+    if spans.windows(2).all(|w| w[0].0.end <= w[1].0.start) {
+        let mut runs = Vec::with_capacity(spans.len() * 2 + 1);
+        let mut at = 0;
+        for (range, style) in spans {
+            if range.start > at {
+                runs.push((at..range.start, None));
+            }
+            runs.push((range.clone(), Some(*style)));
+            at = range.end;
+        }
+        if at < line.len() {
+            runs.push((at..line.len(), None));
+        }
+        return runs;
+    }
+    // Where a run may change: each span's ends, and the line's.
+    let mut cuts: Vec<usize> = Vec::with_capacity(spans.len() * 2 + 2);
+    cuts.push(0);
+    cuts.push(line.len());
+    for (range, _) in spans {
+        cuts.push(range.start);
+        cuts.push(range.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut runs: Vec<(Range<usize>, Option<SpanStyle>)> = Vec::with_capacity(cuts.len());
+    for pair in cuts.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let mut style: Option<SpanStyle> = None;
+        for (range, span) in spans {
+            if range.start > start {
+                break;
+            }
+            if range.end >= end {
+                style.get_or_insert_default().merge(span);
+            }
+        }
+        match runs.last_mut() {
+            Some((last, last_style)) if *last_style == style => last.end = end,
+            _ => runs.push((start..end, style)),
+        }
+    }
+    runs
+}
+/// `line` as `spans` style it, in `font` at `size`, coloured `color` where
+/// no span colours it (`None` if it is empty or has no spans).
+pub(crate) fn styled_line(
+    line: &str,
+    spans: &LineSpans,
+    color: crate::scene::Color,
+    size: f32,
+    font: &crate::text_layout::FontStyle,
+    looks: &[SpanLook],
+) -> Option<crate::rich_text::RichText> {
+    if line.is_empty() || spans.is_empty() {
+        return None;
+    }
+    // Guarantee every span is non-empty, in bounds, sorted by start, and on
+    // UTF-8 character boundaries before building runs or slicing `line`.
+    let valid = spans.iter().all(|(range, _)| {
+        range.start < range.end
+            && range.end <= line.len()
+            && line.is_char_boundary(range.start)
+            && line.is_char_boundary(range.end)
+    }) && spans.windows(2).all(|w| w[0].0.start <= w[1].0.start);
+    let spans: std::borrow::Cow<'_, LineSpans> = if valid {
+        std::borrow::Cow::Borrowed(spans)
+    } else {
+        let mut normalized: LineSpans = spans
+            .iter()
+            .filter_map(|(range, style)| Some((clamp_span_range(line, range.clone())?, *style)))
+            .collect();
+        if normalized.is_empty() {
+            return None;
+        }
+        normalized.sort_by_key(|(range, _)| range.start);
+        std::borrow::Cow::Owned(normalized)
+    };
+    let spans: &LineSpans = spans.as_ref();
+    // Spans that only colour (a code highlighter's): runs straight from
+    // them, as before styles, an earlier span keeping what it overlaps.
+    if spans.iter().all(|(_, style)| style.colors_only()) {
+        let run = |range: Range<usize>, color| crate::rich_text::TextRun {
+            range,
+            font: font.clone(),
+            font_size: size,
+            color,
+            ..Default::default()
+        };
+        let mut runs = Vec::with_capacity(spans.len() * 2 + 1);
+        let mut at = 0;
+        for (range, style) in spans {
+            let start = range.start.max(at);
+            if start >= range.end {
+                continue;
+            }
+            if start > at {
+                runs.push(run(at..start, color));
+            }
+            runs.push(run(start..range.end, style.color.unwrap_or(color)));
+            at = range.end;
+        }
+        if at < line.len() {
+            runs.push(run(at..line.len(), color));
+        }
+        return crate::rich_text::RichText::new(line, runs).ok();
+    }
+    let mut styled = runs(line, spans);
+    let boxes = if styled
+        .iter()
+        .any(|(_, s)| s.is_some_and(|s| s.look.is_some()))
+    {
+        picture_runs(line, &mut styled, looks, size)
+    } else {
+        Vec::new()
+    };
+    let runs: Vec<_> = styled
+        .into_iter()
+        .map(|(range, style)| {
+            let style = style.unwrap_or_default();
+            let mut font = font.clone();
+            if let Some(weight) = style.weight {
+                font.weight = weight.clamp(1, 1000);
+            }
+            font.italic |= style.italic;
+            let look = style.look.and_then(|id| look(looks, id));
+            // Edge padding is room before and/or after the atom's text:
+            // `padding[1] < 0` encodes `before = 2 * padding[0]`,
+            // `after = -(padding[1] + 1)` (`TextRun::across_padding`).
+            let lead = look.and_then(|l| l.lead).filter(|v| *v > 0.).unwrap_or(0.);
+            let trail = look.and_then(|l| l.trail).filter(|v| *v > 0.).unwrap_or(0.);
+            let padding = if lead > 0. || trail > 0. {
+                [lead / 2., -1. - trail]
+            } else {
+                [0.; 2]
+            };
+            crate::rich_text::TextRun {
+                range,
+                font,
+                font_size: size,
+                color: style.color.unwrap_or(color),
+                background: style.background,
+                padding,
+                underline: style.underline.then(|| underline(look)),
+                strikethrough: style.strike.then(|| crate::rich_text::Decoration::new(1.)),
+                ..Default::default()
+            }
+        })
+        .collect();
+    crate::rich_text::RichText::new(line, runs)
+        .ok()?
+        .with_inline_boxes(boxes)
+        .ok()
+}
+/// A picture a span's text shows as (`SpanLook::picture`): its SVG and its
+/// `[width, height, descent]` in EM.
+pub(crate) type Picture = (std::sync::Arc<crate::svg::SvgData>, [f32; 3]);
+/// The look `id` names among `looks`.
+fn look(looks: &[SpanLook], id: std::num::NonZeroU32) -> Option<&SpanLook> {
+    looks.get(id.get() as usize - 1)
+}
+/// `styled`'s pictures (`SpanLook::picture`) as runs of their own and
+/// their boxes: each U+FFFC character a box of its own, other text the
+/// span's whole text one box. Rare, out of line.
+#[cold]
+#[inline(never)]
+fn picture_runs(
+    line: &str,
+    styled: &mut Vec<(Range<usize>, Option<SpanStyle>)>,
+    looks: &[SpanLook],
+    size: f32,
+) -> Vec<crate::rich_text::InlineBox> {
+    use crate::rich_text::{INLINE_BOX_CHAR, INLINE_BOX_TEXT, InlineBox};
+    let mut out: Vec<(Range<usize>, Option<SpanStyle>)> = Vec::with_capacity(styled.len());
+    let mut boxes = Vec::new();
+    // The last run out is a box over text, of this look.
+    let mut over_text = None;
+    for (range, style) in styled.drain(..) {
+        let pictured = style.and_then(|s| s.look).and_then(|id| {
+            let (_, [w, h, d]) = look(looks, id)?.picture.as_ref()?;
+            Some((id, [*w, *h, *d]))
+        });
+        let Some((id, extents)) = pictured else {
+            over_text = None;
+            out.push((range, style));
+            continue;
+        };
+        let Some(slice) = line.get(range.clone()) else {
+            over_text = None;
+            out.push((range, style));
+            continue;
+        };
+        let starts_boxed = slice.starts_with(INLINE_BOX_CHAR);
+        let a_box = |at: usize, [w, h, d]: [f32; 3]| InlineBox {
+            width: w * size,
+            height: h * size,
+            baseline: (h - d) * size,
+            ..InlineBox::new(at)
+        };
+        match out.last_mut() {
+            // A box over text: one run, whatever else styles parts of it.
+            Some((last, _))
+                if !starts_boxed && over_text == Some(id) && last.end == range.start =>
+            {
+                last.end = range.end;
+            }
+            // Over replacement characters: each one a run and a box of its
+            // own, the text between them the span's but no box.
+            _ if starts_boxed => {
+                over_text = None;
+                let mut at = range.start;
+                for (offset, c) in slice.char_indices() {
+                    let here = range.start + offset;
+                    if c == INLINE_BOX_CHAR {
+                        if at < here {
+                            out.push((at..here, style));
+                        }
+                        boxes.push(a_box(here, extents));
+                        out.push((here..here + INLINE_BOX_TEXT.len(), style));
+                        at = here + INLINE_BOX_TEXT.len();
+                    }
+                }
+                if at < range.end {
+                    out.push((at..range.end, style));
+                }
+            }
+            // Over text: one box, at its start.
+            _ => {
+                over_text = Some(id);
+                boxes.push(a_box(range.start, extents));
+                out.push((range, style));
+            }
+        }
+    }
+    *styled = out;
+    boxes
+}
+/// An underline in `look`'s colour and place: one point thick in its
+/// text's colour, or the font's thickness when it says either.
+fn underline(look: Option<&SpanLook>) -> crate::rich_text::Decoration {
+    let (color, offset) = look.map_or((None, None), |l| (l.underline_color, l.underline_offset));
+    if color.is_none() && offset.is_none() {
+        return crate::rich_text::Decoration::new(1.);
+    }
+    let mut line = crate::rich_text::Decoration::default();
+    if let Some(color) = color {
+        line = line.color(color);
+    }
+    if let Some(offset) = offset {
+        line = line.offset(offset);
+    }
+    line
+}
+/// What shapes a styled line beyond its text: its runs' weights and
+/// slants (`None`: it shapes as its plain text does).
+fn shape_key(spans: &LineSpans) -> Option<ShapeKey> {
+    if !spans.iter().any(|(_, s)| s.shapes()) {
+        return None;
+    }
+    Some(
+        spans
+            .iter()
+            .filter(|(_, s)| s.shapes())
+            .map(|(r, s)| {
+                (
+                    r.start as u32,
+                    r.end as u32,
+                    s.weight.unwrap_or(0),
+                    s.italic,
+                    s.look.map_or(0, std::num::NonZeroU32::get),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// A text this long (in bytes, or lines) is laid out by its lines; a
+/// shorter one whole, as before.
+pub(crate) const LONG_TEXT_BYTES: usize = 64 * 1024;
+pub(crate) const LONG_TEXT_LINES: usize = 2_000;
+/// Whether `text` is long enough to lay out by its lines.
+pub(crate) fn is_long(text: &str) -> bool {
+    // Its line breaks counted only where there could be enough, a word of
+    // bytes at a time (an iterator of matches costs a call each).
+    text.len() > LONG_TEXT_BYTES
+        || (text.len() > LONG_TEXT_LINES
+            && text.bytes().filter(|byte| *byte == b'\n').count() > LONG_TEXT_LINES)
+}
+
+/// Lines kept shaped: about a few screens' worth.
+const SHAPED_LINES: usize = 1_024;
+
+/// What the shaped lines are for: a change of any shapes them again.
+#[derive(Clone, PartialEq)]
+struct Shaping {
+    size: u32,
+    wrap: Option<u32>,
+    font: crate::text_layout::FontStyle,
+    revision: u64,
+}
+
+/// What an editor keeps across its long text's layouts (one an edit): the
+/// lines it shaped, by their text, and its last layout.
+#[derive(Default)]
+pub(crate) struct LineCache {
+    shaping: RefCell<Option<Shaping>>,
+    shaped: RefCell<HashMap<Box<str>, Shaped>>,
+    /// Lines whose spans shape them (weights, italics), by their text and
+    /// those spans' shaping (`shape_key`).
+    styled: RefCell<HashMap<StyledKey, Shaped>>,
+    /// A wrapped line's height once shaped, by its text: kept when its
+    /// layout is evicted, so the lines above what shows keep their places.
+    heights: RefCell<HashMap<Box<str>, f32>>,
+    clock: Cell<u64>,
+    last: RefCell<Option<Rc<LinesLayout>>>,
+    /// The editor's text revision `last` is of, if it is its committed text.
+    last_revision: Cell<Option<u64>>,
+    highlighter: RefCell<Option<SpanHighlighter>>,
+    /// Its atoms' spans and its spans' looks (`RareLines`): one pointer
+    /// until it has any.
+    rare: RefCell<crate::text_edit::RareBox<RareLines>>,
+    /// Whether `rare` holds anything: asked first, so a line of an editor
+    /// without atoms or looks reads no `RefCell` for them.
+    rare_set: Cell<bool>,
+    /// The highlighter has given a span that shapes its line (a weight,
+    /// italics): only then is a line asked for its spans as it is shaped,
+    /// so one that only colours costs what it did. `restyled`: it just
+    /// became so (`take_restyled`).
+    shapes: Cell<bool>,
+    restyled: Cell<bool>,
+    /// What each line leaves the next, from the first; as far as known.
+    states: RefCell<Vec<u32>>,
+    /// What the lines below the last edit left before it: once the lines
+    /// it changed leave what they did, these hold again (the edit's
+    /// colours end there).
+    tail: RefCell<Option<Tail>>,
+    /// Highlighted lines, by their text and what the line before left.
+    colored: RefCell<HashMap<(Box<str>, u32), Colored>>,
+}
+/// What few editors' lines have (`LineCache::rare`): their atoms' spans
+/// and their spans' looks.
+#[derive(Default)]
+struct RareLines {
+    /// Spans its atoms' styles give (`AtomStyle`), over the whole text by
+    /// start: each line takes those it holds before the highlighter's.
+    atom_spans: Option<Rc<LineSpans>>,
+    /// Its spans' looks (`SpanStyle::look` names one by its place here,
+    /// from 1): an atom's, a highlighter's picture. Only added to, so a
+    /// name stays the look's; `pictured`: one holds a picture.
+    looks: Vec<SpanLook>,
+    pictured: bool,
+}
+/// What the lines below an edit left before it (`LineCache::edited`).
+struct Tail {
+    /// The line the first of them is now.
+    from: usize,
+    /// What entered the first of them.
+    entering: u32,
+    states: Vec<u32>,
+}
+/// A shaped line, and when it was last used.
+type Shaped = (Rc<dyn TextLayout>, u64);
+/// What shapes a styled line's runs: each one's range, weight and slant.
+type ShapeKey = Box<[(u32, u32, u16, bool, u32)]>;
+/// A styled line's text and what shapes its runs (`shape_key`).
+type StyledKey = (Box<str>, ShapeKey);
+/// A highlighted line: its colours, what it leaves the next, when used.
+struct Colored {
+    colors: Rc<LineSpans>,
+    leaves: u32,
+    used: u64,
+}
+impl LineCache {
+    /// The last layout made: the text it shows, by its lines.
+    pub(crate) fn last_layout(&self) -> Option<Rc<LinesLayout>> {
+        self.last.borrow().clone()
+    }
+    /// `text` as a `Text`: the last layout's, edited to it (`Text::edited_to`),
+    /// so a short text's keystroke copies a chunk of it, not all of it.
+    pub(crate) fn text_of(&self, text: &str) -> Text {
+        match self.last.borrow().as_ref() {
+            Some(last) => last.text.edited_to(text),
+            None => Text::new(text),
+        }
+    }
+    /// Let go of the last layout, which holds this cache in turn: called as
+    /// its editor goes (`widgets`), or the two would keep each other, their
+    /// lines and the shaper alive.
+    pub(crate) fn forget_last(&self) {
+        self.last.borrow_mut().take();
+        self.last_revision.set(None);
+    }
+    /// The layout of the text `text` makes, its last one if the text and
+    /// shaping are the same: known by the text's `revision`
+    /// (`TextEditor::revision`) if it is an editor's committed text, before
+    /// `text` is asked for, else by comparing them (a pointer, for a long
+    /// editor's shared text).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn layout(
+        self: &Rc<Self>,
+        text: impl FnOnce() -> Text,
+        text_revision: Option<u64>,
+        size: f32,
+        wrap: Option<f32>,
+        font: &crate::text_layout::FontStyle,
+        revision: u64,
+        shape: impl FnOnce() -> (LineShaper, RichLineShaper),
+    ) -> Rc<LinesLayout> {
+        let shaping = Shaping {
+            size: size.to_bits(),
+            wrap: wrap.map(f32::to_bits),
+            font: font.clone(),
+            revision,
+        };
+        if self.shaping.borrow().as_ref() != Some(&shaping) {
+            self.shaped.borrow_mut().clear();
+            self.styled.borrow_mut().clear();
+            self.heights.borrow_mut().clear();
+            *self.last.borrow_mut() = None;
+            self.last_revision.set(None);
+            *self.shaping.borrow_mut() = Some(shaping);
+        }
+        let previous = self.last.borrow().clone();
+        if let (Some(last), Some(now)) = (&previous, text_revision)
+            && self.last_revision.get() == Some(now)
+        {
+            return last.clone();
+        }
+        let text = text();
+        if let Some(last) = &previous
+            && last.text == text
+        {
+            self.last_revision.set(text_revision);
+            return last.clone();
+        }
+        let layout = Rc::new(match &previous {
+            // An edit: the old layout's lines, those it changed found again.
+            Some(old) => {
+                let prefix = old.text.common_prefix(&text);
+                let suffix = old.text.common_suffix(&text, prefix);
+                let layout = LinesLayout::edited(old, text, prefix, suffix);
+                self.edited(Some((old, prefix, suffix)), &layout);
+                layout
+            }
+            None => {
+                let layout = LinesLayout::new(text, wrap, shape(), self.clone());
+                self.edited(None, &layout);
+                layout
+            }
+        });
+        *self.last.borrow_mut() = Some(layout.clone());
+        self.last_revision.set(text_revision);
+        layout
+    }
+    /// The text went from `old` to `new`'s: what the lines above the edit
+    /// leave holds, and what those below it left is kept for when the
+    /// edited lines leave what they did.
+    fn edited(&self, old: Option<(&LinesLayout, usize, usize)>, new: &LinesLayout) {
+        let mut states = self.states.borrow_mut();
+        let mut tail = self.tail.borrow_mut();
+        *tail = None;
+        let Some((old, prefix, suffix)) = old else {
+            states.clear();
+            return;
+        };
+        let first = new.line_of(prefix);
+        let (old_last, new_last) = (
+            old.line_of(old.text.len() - suffix),
+            new.line_of(new.text.len() - suffix),
+        );
+        // The lines below the edit, as far as their states were known, with
+        // what entered the first of them.
+        if states.len() > old_last + 1 {
+            *tail = Some(Tail {
+                from: new_last + 1,
+                entering: states[old_last],
+                states: states[old_last + 1..].to_vec(),
+            });
+        }
+        states.truncate(first);
+    }
+    /// The next line leaves `leaves`. Below an edit, once what a line
+    /// leaves is what it left before, the lines below it leave what they
+    /// did: those are known again, and asked for no more.
+    fn push_state(&self, states: &mut Vec<u32>, leaves: u32) {
+        states.push(leaves);
+        let line = states.len() - 1;
+        let mut tail = self.tail.borrow_mut();
+        let Some(below) = tail.as_ref() else {
+            return;
+        };
+        let holds = if line + 1 == below.from {
+            (leaves == below.entering).then_some(0)
+        } else if line >= below.from {
+            match below.states.get(line - below.from) {
+                Some(old) => (leaves == *old).then_some(line - below.from + 1),
+                None => {
+                    *tail = None;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(from) = holds {
+            states.extend_from_slice(&below.states[from..]);
+            *tail = None;
+        }
+    }
+    /// Style lines with `highlighter` (none: the editor's style).
+    pub(crate) fn set_highlighter(&self, highlighter: Option<SpanHighlighter>) {
+        *self.highlighter.borrow_mut() = highlighter;
+        self.shapes.set(false);
+        self.states.borrow_mut().clear();
+        *self.tail.borrow_mut() = None;
+        self.colored.borrow_mut().clear();
+    }
+    /// Ask the highlighter for every line anew.
+    pub(crate) fn rehighlight(&self) {
+        let highlighter = self.highlighter.borrow().clone();
+        self.set_highlighter(highlighter);
+    }
+    pub(crate) fn highlighted(&self) -> bool {
+        self.highlighter.borrow().is_some()
+            || (self.rare_set.get()
+                && (self.rare.borrow().as_ref()).is_some_and(|rare| rare.atom_spans.is_some()))
+    }
+    /// The name a span gives `look` (`SpanStyle::look`): the same for the
+    /// same look.
+    pub(crate) fn look(&self, look: SpanLook) -> std::num::NonZeroU32 {
+        let mut rare = self.rare.borrow_mut();
+        let rare = rare.get_or_insert_default();
+        self.rare_set.set(true);
+        let at = match rare.looks.iter().position(|known| known.same(&look)) {
+            Some(at) => at,
+            None => {
+                rare.pictured |= look.picture.is_some();
+                rare.looks.push(look);
+                rare.looks.len() - 1
+            }
+        };
+        std::num::NonZeroU32::new(at as u32 + 1).expect("a look's name")
+    }
+    /// The name a span gives `svg` at `extents` (`[width, height, descent]`
+    /// in EM) to show as a picture (`SpanStyle::inline_svg`): the same for
+    /// the same picture at the same size.
+    pub(crate) fn picture(
+        &self,
+        svg: std::sync::Arc<crate::svg::SvgData>,
+        extents: [f32; 3],
+    ) -> std::num::NonZeroU32 {
+        self.look(SpanLook {
+            picture: Some((svg, extents)),
+            ..SpanLook::default()
+        })
+    }
+    /// Its spans' looks, as `SpanStyle::look` names them.
+    pub(crate) fn looks(&self) -> std::cell::Ref<'_, [SpanLook]> {
+        std::cell::Ref::map(self.rare.borrow(), |rare| {
+            rare.as_ref().map_or(&[][..], |rare| &rare.looks[..])
+        })
+    }
+    /// Whether one of its looks is a picture.
+    pub(crate) fn pictured(&self) -> bool {
+        self.rare_set.get() && (self.rare.borrow().as_ref()).is_some_and(|rare| rare.pictured)
+    }
+    /// Whether it has looks or atom spans at all (`looks` is empty without).
+    pub(crate) fn has_rare(&self) -> bool {
+        self.rare_set.get()
+    }
+    /// Where the pictures on the lines between `top` and `bottom` show,
+    /// in the area's points, and what each is: every box a span's picture
+    /// holds (an atom's, a highlighter's).
+    pub(crate) fn pictures_between(
+        &self,
+        layout: &LinesLayout,
+        top: f32,
+        bottom: f32,
+        size: f32,
+    ) -> Vec<(Rect, std::sync::Arc<crate::svg::SvgData>)> {
+        if !self.pictured() {
+            return Vec::new();
+        }
+        let mut shown = Vec::new();
+        for i in layout.lines_between(top, bottom) {
+            let Some(spans) = self.spans(layout, i) else {
+                continue;
+            };
+            for (at, x, y) in layout.line(i).inline_boxes() {
+                let looks = self.looks();
+                let Some((svg, [w, h, _])) = spans
+                    .iter()
+                    .filter(|(range, _)| range.contains(&at))
+                    .find_map(|(_, style)| look(&looks, style.look?)?.picture.as_ref())
+                else {
+                    continue;
+                };
+                let rect = layout.shift(i, Rect::new(x, y, w * size, h * size));
+                shown.push((rect, svg.clone()));
+            }
+        }
+        shown
+    }
+    /// Its atoms' spans over the whole text, by start (none: no atom styled).
+    pub(crate) fn set_atom_spans(&self, spans: Option<LineSpans>) {
+        if let Some(spans) = &spans
+            && !self.shapes.get()
+            && spans.iter().any(|(_, style)| style.shapes())
+        {
+            self.shapes.set(true);
+            self.restyled.set(true);
+        }
+        let mut rare = self.rare.borrow_mut();
+        if spans.is_some() || rare.is_some() {
+            rare.get_or_insert_default().atom_spans = spans.map(Rc::new);
+            self.rare_set.set(true);
+        }
+    }
+    /// Whether a line's spans shape it now that did not before: what was
+    /// laid out without them is laid out again.
+    pub(crate) fn take_restyled(&self) -> bool {
+        self.restyled.replace(false)
+    }
+    /// Line `i`'s spans, if it has a highlighter: what the lines above
+    /// it leave found first (each once, until one changes).
+    pub(crate) fn spans(&self, layout: &LinesLayout, i: usize) -> Option<Rc<LineSpans>> {
+        if self.rare_set.get() {
+            return self.spans_with_atoms(layout, i);
+        }
+        self.highlighted_spans(layout, i)
+    }
+    /// `spans` of an editor whose atoms have spans: its atoms' before its
+    /// highlighter's. Rare, out of line.
+    #[cold]
+    #[inline(never)]
+    fn spans_with_atoms(&self, layout: &LinesLayout, i: usize) -> Option<Rc<LineSpans>> {
+        let atoms = (self.rare.borrow().as_ref()).and_then(|rare| rare.atom_spans.clone());
+        let colors = self.highlighted_spans(layout, i);
+        let Some(atoms) = atoms else {
+            return colors;
+        };
+        let line_text = layout.line_text(i);
+        atoms_on_line(&atoms, layout.line_range(i), &line_text, colors)
+    }
+    /// Line `i`'s highlighter spans, if it has one. In `spans` itself, as
+    /// before atoms: a call of its own cost every line drawn.
+    #[inline(always)]
+    fn highlighted_spans(&self, layout: &LinesLayout, i: usize) -> Option<Rc<LineSpans>> {
+        let highlight = self.highlighter.borrow().clone()?;
+        loop {
+            let known = self.states.borrow().len();
+            if known >= i {
+                break;
+            }
+            let before = if known == 0 {
+                0
+            } else {
+                self.states.borrow()[known - 1]
+            };
+            let (_, leaves) = self.highlight(&highlight, &layout.line_text(known), before);
+            self.push_state(&mut self.states.borrow_mut(), leaves);
+        }
+        let before = if i == 0 {
+            0
+        } else {
+            self.states.borrow()[i - 1]
+        };
+        let (colors, leaves) = self.highlight(&highlight, &layout.line_text(i), before);
+        let mut states = self.states.borrow_mut();
+        if states.len() == i {
+            self.push_state(&mut states, leaves);
+        }
+        Some(colors)
+    }
+    /// `text` highlighted after a line that left `before` (from the cache
+    /// if it is there; no borrow is held while the highlighter runs).
+    fn highlight(
+        &self,
+        highlight: &SpanHighlighter,
+        text: &str,
+        before: u32,
+    ) -> (Rc<LineSpans>, u32) {
+        let tick = self.clock.get() + 1;
+        self.clock.set(tick);
+        let key = (Box::<str>::from(text), before);
+        if let Some(hit) = self.colored.borrow_mut().get_mut(&key) {
+            hit.used = tick;
+            return (hit.colors.clone(), hit.leaves);
+        }
+        let (mut colors, leaves) = highlight(text, before);
+        // Within the line, in order, on character boundaries.
+        colors.retain_mut(|(range, _)| match clamp_span_range(text, range.clone()) {
+            Some(clamped) => {
+                *range = clamped;
+                true
+            }
+            None => false,
+        });
+        colors.sort_by_key(|(range, _)| range.start);
+        if !self.shapes.get() && colors.iter().any(|(_, style)| style.shapes()) {
+            self.shapes.set(true);
+            self.restyled.set(true);
+        }
+        let colors = Rc::new(colors);
+        let mut colored = self.colored.borrow_mut();
+        if colored.len() >= SHAPED_LINES * 4 {
+            let mut uses: Vec<u64> = colored.values().map(|c| c.used).collect();
+            let half = uses.len() / 2;
+            let (_, median, _) = uses.select_nth_unstable(half);
+            let median = *median;
+            colored.retain(|_, c| c.used > median);
+        }
+        colored.insert(
+            key,
+            Colored {
+                colors: colors.clone(),
+                leaves,
+                used: tick,
+            },
+        );
+        (colors, leaves)
+    }
+    /// Line `i` shaped with the runs its spans give it, if they shape it
+    /// (a weight, italics): `None` for a line shaped as its plain text.
+    fn styled(&self, layout: &LinesLayout, i: usize, text: &str) -> Option<Rc<dyn TextLayout>> {
+        if !self.shapes.get() {
+            return None;
+        }
+        let spans = self.spans(layout, i)?;
+        let key = (Box::<str>::from(text), shape_key(&spans)?);
+        let tick = self.clock.get() + 1;
+        self.clock.set(tick);
+        if let Some((layout, used)) = self.styled.borrow_mut().get_mut(&key) {
+            *used = tick;
+            return Some(layout.clone());
+        }
+        let (size, font) = {
+            let shaping = self.shaping.borrow();
+            let shaping = shaping.as_ref()?;
+            (f32::from_bits(shaping.size), shaping.font.clone())
+        };
+        let rich = styled_line(
+            text,
+            &spans,
+            crate::scene::Color(0, 0, 0, 255),
+            size,
+            &font,
+            &self.looks(),
+        )?;
+        let shaped: Rc<dyn TextLayout> = (layout.rich)(&rich, layout.wrap).into();
+        let mut styled = self.styled.borrow_mut();
+        evict(&mut styled);
+        styled.insert(key, (shaped.clone(), tick));
+        Some(shaped)
+    }
+    /// Line `text`, shaped (from the cache if it is there).
+    fn line(&self, text: &str, shape: &LineShaper, wrap: Option<f32>) -> Rc<dyn TextLayout> {
+        let tick = self.clock.get() + 1;
+        self.clock.set(tick);
+        if let Some((layout, used)) = self.shaped.borrow_mut().get_mut(text) {
+            *used = tick;
+            return layout.clone();
+        }
+        let layout: Rc<dyn TextLayout> = shape(text, wrap).into();
+        let mut shaped = self.shaped.borrow_mut();
+        evict(&mut shaped);
+        shaped.insert(text.into(), (layout.clone(), tick));
+        layout
+    }
+}
+/// Shaped lines past the most kept: the least recently used half goes
+/// (amortized, a line a shape).
+fn evict<K: Eq + std::hash::Hash>(shaped: &mut HashMap<K, Shaped>) {
+    if shaped.len() >= SHAPED_LINES {
+        let mut uses: Vec<u64> = shaped.values().map(|(_, used)| *used).collect();
+        let (_, median, _) = uses.select_nth_unstable(SHAPED_LINES / 2);
+        let median = *median;
+        shaped.retain(|_, (_, used)| *used > median);
+    }
+}
+
+/// Heights a line at a time, and the sum of those above any line, both in
+/// `O(log n)` (a Fenwick tree).
+struct Heights {
+    tree: Vec<f64>,
+    each: Vec<f32>,
+}
+impl Heights {
+    fn new(each: Vec<f32>) -> Self {
+        let mut tree: Vec<f64> = each.iter().map(|h| *h as f64).collect();
+        for i in 0..tree.len() {
+            let parent = i | (i + 1);
+            if parent < tree.len() {
+                tree[parent] += tree[i];
+            }
+        }
+        Self { tree, each }
+    }
+    /// The heights of the lines above line `i`.
+    fn above(&self, i: usize) -> f64 {
+        let mut sum = 0.;
+        let mut at = i;
+        while at > 0 {
+            sum += self.tree[at - 1];
+            at &= at - 1;
+        }
+        sum
+    }
+    fn set(&mut self, i: usize, height: f32) {
+        let delta = height as f64 - self.each[i] as f64;
+        self.each[i] = height;
+        let mut at = i;
+        while at < self.tree.len() {
+            self.tree[at] += delta;
+            at |= at + 1;
+        }
+    }
+    /// The line at `y` (the last if below them all).
+    fn line_at(&self, y: f64) -> usize {
+        let n = self.tree.len();
+        let (mut at, mut rest) = (0, y);
+        let mut step = n.next_power_of_two();
+        while step > 0 {
+            let next = at + step;
+            if next <= n && self.tree[next - 1] <= rest {
+                at = next;
+                rest -= self.tree[next - 1];
+            }
+            step >>= 1;
+        }
+        at.min(n.saturating_sub(1))
+    }
+    fn total(&self) -> f64 {
+        self.above(self.tree.len())
+    }
+}
+
+/// A long text laid out by its lines (see the module).
+pub(crate) struct LinesLayout {
+    /// The text, shared with its editor (its lines, and where each starts).
+    text: Text,
+    wrap: Option<f32>,
+    /// A row's height, and an estimate of a byte's advance (for unwrapped
+    /// width and wrapped heights before a line is shaped).
+    row: f32,
+    advance: f32,
+    /// The longest line's bytes, for the unwrapped width.
+    longest: usize,
+    widest: Cell<f32>,
+    heights: Option<RefCell<Heights>>,
+    shape: LineShaper,
+    rich: RichLineShaper,
+    cache: Rc<LineCache>,
+    /// Lines across chunks, joined once (a long line's every draw would
+    /// copy it): a few, by number.
+    joined: RefCell<HashMap<usize, Arc<str>>>,
+}
+/// A line's text: in its chunk, or joined across chunks and kept.
+pub(crate) enum LineText<'a> {
+    In(&'a str),
+    Joined(Arc<str>),
+}
+impl std::ops::Deref for LineText<'_> {
+    type Target = str;
+    fn deref(&self) -> &str {
+        match self {
+            LineText::In(text) => text,
+            LineText::Joined(text) => text,
+        }
+    }
+}
+impl LineText<'_> {
+    /// As a node's text: the joined line shared, not copied.
+    pub(crate) fn to_arc(&self) -> Arc<str> {
+        match self {
+            LineText::In(text) => Arc::from(*text),
+            LineText::Joined(text) => text.clone(),
+        }
+    }
+}
+/// Joined lines a layout keeps, at most.
+const JOINED_LINES: usize = 64;
+impl LinesLayout {
+    fn new(
+        text: Text,
+        wrap: Option<f32>,
+        (shape, rich): (LineShaper, RichLineShaper),
+        cache: Rc<LineCache>,
+    ) -> Self {
+        let longest = text.longest_line();
+        let sample = shape("0", None);
+        let (advance, row) = sample.size();
+        let mut layout = Self {
+            text,
+            wrap,
+            // Any height a line can have (a fraction of a point too), but
+            // none: a line is found by dividing by it.
+            row: if row > 0. { row } else { 1. },
+            advance: advance.max(0.),
+            longest,
+            widest: Cell::new(0.),
+            heights: None,
+            shape,
+            rich,
+            cache,
+            joined: RefCell::default(),
+        };
+        if let Some(width) = wrap {
+            let known = layout.cache.heights.borrow();
+            let each = (0..layout.line_count())
+                .map(|i| {
+                    let line = layout.line_text(i);
+                    known
+                        .get(&*line)
+                        .copied()
+                        .unwrap_or_else(|| layout.estimate(&line, width))
+                })
+                .collect();
+            drop(known);
+            layout.heights = Some(RefCell::new(Heights::new(each)));
+        }
+        layout
+    }
+    /// `old`'s layout of the text it became, `text`: the same as `text`'s
+    /// own. The text starts with `prefix` bytes of `old`'s and ends with
+    /// `suffix`: the lines between are measured again, the rest kept.
+    fn edited(old: &LinesLayout, text: Text, prefix: usize, suffix: usize) -> Self {
+        let (old_len, new_len) = (old.text.len(), text.len());
+        // Lines starting before the edit; those after it, moved.
+        let kept = old.text.line_of(prefix) + 1;
+        let moved = old.text.line_of(old_len - suffix) + 1;
+        let first_moved = text.line_of(new_len - suffix) + 1;
+        let mut layout = Self {
+            text,
+            wrap: old.wrap,
+            row: old.row,
+            advance: old.advance,
+            longest: old.longest,
+            widest: Cell::new(old.widest.get()),
+            heights: None,
+            shape: old.shape.clone(),
+            rich: old.rich.clone(),
+            cache: old.cache.clone(),
+            joined: RefCell::default(),
+        };
+        // The edited lines' lengths count for the longest.
+        for i in kept - 1..first_moved.min(layout.line_count()) {
+            layout.longest = layout.longest.max(layout.line_range(i).len());
+        }
+        if let (Some(width), Some(heights)) = (old.wrap, &old.heights) {
+            let old_each = &heights.borrow().each;
+            let known = layout.cache.heights.borrow();
+            let mut each = Vec::with_capacity(layout.line_count());
+            each.extend_from_slice(&old_each[..kept - 1]);
+            for i in kept - 1..first_moved {
+                let line = layout.line_text(i);
+                each.push(
+                    known
+                        .get(&*line)
+                        .copied()
+                        .unwrap_or_else(|| layout.estimate(&line, width)),
+                );
+            }
+            each.extend_from_slice(&old_each[moved..]);
+            drop(known);
+            layout.heights = Some(RefCell::new(Heights::new(each)));
+        }
+        layout
+    }
+    /// A wrapped line's height before it is shaped: its rows at the
+    /// estimated advance.
+    fn estimate(&self, line: &str, width: f32) -> f32 {
+        let rows = ((line.len() as f32 * self.advance) / width.max(1.))
+            .ceil()
+            .max(1.);
+        rows * self.row
+    }
+    /// How many lines it has.
+    pub(crate) fn line_count(&self) -> usize {
+        self.text.line_count()
+    }
+    /// Line `i`'s bytes in the text, its line break excluded.
+    pub(crate) fn line_range(&self, i: usize) -> Range<usize> {
+        self.text.line_range(i)
+    }
+    pub(crate) fn line_text(&self, i: usize) -> LineText<'_> {
+        if let Some(text) = self.joined.borrow().get(&i) {
+            return LineText::Joined(text.clone());
+        }
+        match self.text.line(i) {
+            std::borrow::Cow::Borrowed(text) => LineText::In(text),
+            std::borrow::Cow::Owned(text) => {
+                let text: Arc<str> = text.into();
+                let mut joined = self.joined.borrow_mut();
+                if joined.len() >= JOINED_LINES {
+                    joined.clear();
+                }
+                joined.insert(i, text.clone());
+                LineText::Joined(text)
+            }
+        }
+    }
+    /// The line holding byte `offset` (a line's end, before its break, is
+    /// its own; the offset after the break, the next line's).
+    pub(crate) fn line_of(&self, offset: usize) -> usize {
+        self.text.line_of(offset)
+    }
+    /// Where line `i` starts down the layout.
+    pub(crate) fn top(&self, i: usize) -> f32 {
+        match &self.heights {
+            Some(heights) => heights.borrow().above(i) as f32,
+            None => i as f32 * self.row,
+        }
+    }
+    /// Line `i`'s height (as shaped, or estimated if it is not yet).
+    pub(crate) fn height(&self, i: usize) -> f32 {
+        match &self.heights {
+            Some(heights) => heights.borrow().each[i],
+            None => self.row,
+        }
+    }
+    /// The line at `y` down the layout.
+    pub(crate) fn line_at(&self, y: f32) -> usize {
+        let y = y.max(0.);
+        match &self.heights {
+            Some(heights) => heights.borrow().line_at(y as f64),
+            None => ((y / self.row) as usize).min(self.line_count() - 1),
+        }
+    }
+    /// The lines that show between `top` and `bottom`, shaped: their
+    /// numbers, the first and the last but one.
+    pub(crate) fn lines_between(&self, top: f32, bottom: f32) -> Range<usize> {
+        let first = self.line_at(top);
+        let mut end = first;
+        // Shaping a wrapped line corrects its height, which moves those
+        // below: each is placed after the one above it is shaped.
+        while end < self.line_count() && self.top(end) < bottom {
+            self.line(end);
+            end += 1;
+        }
+        first..end.max(first + 1).min(self.line_count())
+    }
+    /// Line `i`, shaped.
+    pub(crate) fn line(&self, i: usize) -> Rc<dyn TextLayout> {
+        let text = self.line_text(i);
+        let layout = match self.cache.styled(self, i, &text) {
+            Some(layout) => layout,
+            None => self.cache.line(&text, &self.shape, self.wrap),
+        };
+        let (width, height) = layout.size();
+        if width > self.widest.get() {
+            self.widest.set(width);
+        }
+        if let Some(heights) = &self.heights {
+            let height = height.max(self.row);
+            if heights.borrow().each[i] != height {
+                heights.borrow_mut().set(i, height);
+                self.cache
+                    .heights
+                    .borrow_mut()
+                    .insert((*text).into(), height);
+            }
+        }
+        layout
+    }
+    /// Line `i`'s local position for text position `position`.
+    fn local(&self, i: usize, position: TextPosition) -> TextPosition {
+        let range = self.line_range(i);
+        TextPosition {
+            byte_offset: position.byte_offset.clamp(range.start, range.end) - range.start,
+            affinity: position.affinity,
+        }
+    }
+    fn shift(&self, i: usize, rect: Rect) -> Rect {
+        Rect::new(rect.x, rect.y + self.top(i), rect.width, rect.height)
+    }
+    /// The selection of `range`, only on the lines between `top` and
+    /// `bottom`: what an editor draws of a selection of the whole file.
+    pub(crate) fn selection_between(
+        &self,
+        range: Range<usize>,
+        top: f32,
+        bottom: f32,
+    ) -> Vec<Rect> {
+        let (start, end) = (range.start.min(range.end), range.start.max(range.end));
+        if start == end {
+            return Vec::new();
+        }
+        let shown = self.lines_between(top, bottom);
+        let lines = shown.start.max(self.line_of(start))..shown.end.min(self.line_of(end) + 1);
+        self.selection_on(start..end, lines)
+    }
+    /// The selection of `range` on `lines`, each shaped.
+    fn selection_on(&self, range: Range<usize>, lines: Range<usize>) -> Vec<Rect> {
+        let (start, end) = (range.start, range.end);
+        let mut rects = Vec::new();
+        for i in lines {
+            let line = self.line_range(i);
+            let (a, b) = (start.max(line.start), end.min(line.end));
+            if a >= b {
+                // An empty line in the selection: its line break, a little wide.
+                if line.is_empty() && start <= line.start && end > line.end {
+                    let row = self.line(i).caret_position(Default::default());
+                    let width = crate::text_layout::empty_line_width(row.height);
+                    let sliver = Rect::new(row.x, row.y, width, row.height);
+                    rects.push(self.shift(i, sliver));
+                }
+                continue;
+            }
+            let layout = self.line(i);
+            rects.extend(
+                layout
+                    .selection(a - line.start..b - line.start)
+                    .into_iter()
+                    .map(|rect| self.shift(i, rect)),
+            );
+        }
+        rects
+    }
+}
+impl TextLayout for LinesLayout {
+    fn size(&self) -> (f32, f32) {
+        let height = match &self.heights {
+            Some(heights) => heights.borrow().total() as f32,
+            None => self.line_count() as f32 * self.row,
+        };
+        let width = match self.wrap {
+            Some(width) => width,
+            None => self.widest.get().max(self.longest as f32 * self.advance),
+        };
+        (width, height)
+    }
+    fn hit_test(&self, x: f32, y: f32) -> usize {
+        self.hit_position(x, y).byte_offset
+    }
+    fn hit_position(&self, x: f32, y: f32) -> TextPosition {
+        let i = self.line_at(y);
+        let layout = self.line(i);
+        let local = layout.hit_position(x, y.max(0.) - self.top(i));
+        let range = self.line_range(i);
+        TextPosition {
+            byte_offset: range.start + local.byte_offset.min(range.len()),
+            // Its line's end is before its break, which a caret sits after.
+            affinity: if local.byte_offset >= range.len() && i + 1 < self.line_count() {
+                TextAffinity::After
+            } else {
+                local.affinity
+            },
+        }
+    }
+    fn caret(&self, byte_offset: usize) -> Rect {
+        self.caret_position(TextPosition {
+            byte_offset,
+            affinity: TextAffinity::After,
+        })
+    }
+    fn caret_position(&self, position: TextPosition) -> Rect {
+        let i = self.line_of(position.byte_offset.min(self.text.len()));
+        let layout = self.line(i);
+        self.shift(i, layout.caret_position(self.local(i, position)))
+    }
+    /// The selection of `range`: its own lines shaped, not those above it
+    /// (a composition's underline, a few characters of a long file).
+    fn selection(&self, range: Range<usize>) -> Vec<Rect> {
+        let (start, end) = (range.start.min(range.end), range.start.max(range.end));
+        if start == end {
+            return Vec::new();
+        }
+        self.selection_on(start..end, self.line_of(start)..self.line_of(end) + 1)
+    }
+    fn selection_within(&self, range: Range<usize>, top: f32, bottom: f32) -> Vec<Rect> {
+        self.selection_between(range, top, bottom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A highlighted line's spans are this big and no bigger: main's
+    /// sixteen bytes, an underline, and a four-byte name of the rare rest
+    /// (`SpanLook`: an underline's colour and place, a lead, a picture). A
+    /// span and its range stay forty bytes.
+    #[test]
+    fn span_style_stays_its_size() {
+        assert_eq!(std::mem::size_of::<Option<std::num::NonZeroU32>>(), 4);
+        assert_eq!(std::mem::size_of::<SpanStyle>(), 24);
+        assert_eq!(std::mem::size_of::<(Range<usize>, SpanStyle)>(), 40);
+    }
+
+    /// Spans that only colour give their runs as before styles: in order,
+    /// an earlier span keeping what a later one overlaps, the rest the
+    /// editor's colour.
+    #[test]
+    fn colour_spans_give_runs_as_before_styles() {
+        use crate::scene::Color;
+        let (red, blue, ink) = (
+            Color(255, 0, 0, 255),
+            Color(0, 0, 255, 255),
+            Color(0, 0, 0, 255),
+        );
+        let spans: LineSpans = vec![(1..4, red.into()), (2..6, blue.into())];
+        let font = crate::text_layout::FontStyle::default();
+        let rich = styled_line("abcdefgh", &spans, ink, 14., &font, &[]).unwrap();
+        let runs: Vec<_> = rich
+            .runs()
+            .iter()
+            .map(|r| (r.range.clone(), r.color))
+            .collect();
+        assert_eq!(runs, [(0..1, ink), (1..4, red), (4..6, blue), (6..8, ink)]);
+    }
+    use crate::text_layout::{FallbackTextLayout, FontStyle};
+
+    fn rich() -> RichLineShaper {
+        Rc::new(|rich, width| Box::new(FallbackTextLayout::with_rich(rich, width)))
+    }
+    fn shaper() -> (LineShaper, RichLineShaper) {
+        (
+            Rc::new(|text, width| Box::new(FallbackTextLayout::new(text, 14., width))),
+            rich(),
+        )
+    }
+    fn lines(text: &str, wrap: Option<f32>) -> Rc<LinesLayout> {
+        Rc::new(LineCache::default()).layout(
+            || Text::new(text),
+            None,
+            14.,
+            wrap,
+            &FontStyle::default(),
+            0,
+            shaper,
+        )
+    }
+
+    /// Laid out by its lines, a text has the carets, hits and selections it
+    /// has laid out whole, wrapped or not.
+    #[test]
+    fn lines_lay_out_as_the_whole_text_does() {
+        let text =
+            "fn main() {\n\n    let wide = \"a line long enough to wrap twice over\";\n}\nend";
+        for wrap in [None, Some(120.)] {
+            let whole = FallbackTextLayout::new(text, 14., wrap);
+            let lines = lines(text, wrap);
+            assert_eq!(whole.size().1, lines.size().1, "{wrap:?}");
+            for offset in 0..=text.len() {
+                if !text.is_char_boundary(offset) {
+                    continue;
+                }
+                for affinity in [TextAffinity::Before, TextAffinity::After] {
+                    let position = TextPosition {
+                        byte_offset: offset,
+                        affinity,
+                    };
+                    assert_eq!(
+                        whole.caret_position(position),
+                        lines.caret_position(position),
+                        "caret {offset} {affinity:?} {wrap:?}"
+                    );
+                }
+                for end in offset..=text.len() {
+                    assert_eq!(
+                        whole.selection(offset..end),
+                        lines.selection(offset..end),
+                        "selection {offset}..{end} {wrap:?}"
+                    );
+                }
+            }
+            let (_, height) = whole.size();
+            let mut y = -5.;
+            while y < height + 10. {
+                let mut x = -5.;
+                while x < 400. {
+                    assert_eq!(
+                        whole.hit_position(x, y).byte_offset,
+                        lines.hit_position(x, y).byte_offset,
+                        "hit {x} {y} {wrap:?}"
+                    );
+                    x += 7.;
+                }
+                y += 5.;
+            }
+        }
+    }
+
+    /// An edit finds the lines it changed and moves those after it: the
+    /// same lines a layout of the new text has, wrapped or not.
+    #[test]
+    fn an_edit_lays_out_as_the_text_it_makes_does() {
+        let mut text = String::from("one\ntwo\n\nthree four five six seven\neight");
+        let edits: [(usize, usize, &str); 8] = [
+            (0, 0, "zero\n"),
+            (4, 9, ""),
+            (7, 7, "a\nb\nc"),
+            (3, 12, "x"),
+            (0, 5, ""),
+            (2, 2, "\n\n"),
+            (1, 3, "long line that wraps around and around"),
+            (0, 0, ""),
+        ];
+        for wrap in [None, Some(60.)] {
+            let cache = Rc::new(LineCache::default());
+            let mut current = text.clone();
+            cache.layout(
+                || Text::new(&current),
+                None,
+                14.,
+                wrap,
+                &FontStyle::default(),
+                0,
+                shaper,
+            );
+            for (start, end, insert) in edits {
+                let (start, end) = (start.min(current.len()), end.min(current.len()));
+                current.replace_range(start.min(end)..end, insert);
+                let layout = cache.layout(
+                    || Text::new(&current),
+                    None,
+                    14.,
+                    wrap,
+                    &FontStyle::default(),
+                    0,
+                    shaper,
+                );
+                let fresh = lines(&current, wrap);
+                assert_eq!(
+                    (0..layout.line_count())
+                        .map(|i| layout.line_range(i))
+                        .collect::<Vec<_>>(),
+                    (0..fresh.line_count())
+                        .map(|i| fresh.line_range(i))
+                        .collect::<Vec<_>>(),
+                    "{current:?} {wrap:?}"
+                );
+                assert_eq!(layout.size().1, fresh.size().1, "{current:?} {wrap:?}");
+                assert!(layout.longest >= fresh.longest);
+            }
+            text = current;
+        }
+    }
+
+    /// A file of 100,000 lines shapes the lines asked for, not the file,
+    /// and keeps a few bytes a line.
+    #[test]
+    fn a_long_file_shapes_only_the_lines_it_shows() {
+        let shaped = Rc::new(Cell::new(0));
+        let count = shaped.clone();
+        let shape: LineShaper = Rc::new(move |text, width| {
+            count.set(count.get() + 1);
+            Box::new(FallbackTextLayout::new(text, 14., width))
+        });
+        let text: String = (0..100_000).map(|i| format!("line {i}\n")).collect();
+        let cache = Rc::new(LineCache::default());
+        let layout = cache.layout(
+            || Text::new(&text),
+            None,
+            14.,
+            None,
+            &FontStyle::default(),
+            0,
+            || (shape, rich()),
+        );
+        let shown = layout.lines_between(50_000. * layout.row, 50_000. * layout.row + 600.);
+        assert_eq!(shown.start, 50_000);
+        assert!(shown.len() < 40, "{shown:?}");
+        let caret = layout.caret(text.find("line 99999").unwrap());
+        assert_eq!(caret.y, 99_999. * layout.row);
+        // The sample row, the lines shown and the caret's.
+        assert!(shaped.get() < 45, "{}", shaped.get());
+        // A selection (a composition's underline) shapes its own lines, not
+        // every line above it.
+        let at = text.find("line 70000").unwrap();
+        let before = shaped.get();
+        assert_eq!(layout.selection(at..at + 4).len(), 1);
+        assert!(shaped.get() - before <= 1, "{}", shaped.get() - before);
+    }
+
+    fn laid(cache: &Rc<LineCache>, text: &str) -> Rc<LinesLayout> {
+        cache.layout(
+            || Text::new(text),
+            None,
+            14.,
+            Some(200.),
+            &FontStyle::default(),
+            0,
+            shaper,
+        )
+    }
+
+    /// Non-UTF-8-boundary, out-of-bounds, and unsorted spans with looks or
+    /// inline pictures clamp cleanly to character boundaries and never panic
+    /// in `styled_line` or `picture_runs`.
+    #[test]
+    fn styled_line_clamps_non_utf8_and_out_of_bounds_spans_with_looks() {
+        use crate::scene::Color;
+        let ink = Color(0, 0, 0, 255);
+        let accent = Color(30, 120, 240, 255);
+        let font = FontStyle::default();
+        let svg = Arc::new(
+            crate::svg::SvgData::new(
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"></svg>"#.to_vec(),
+            )
+            .unwrap(),
+        );
+        let looks = vec![
+            SpanLook {
+                underline_color: Some(accent),
+                lead: Some(12.),
+                ..SpanLook::default()
+            },
+            SpanLook {
+                picture: Some((svg, [1., 1., 0.2])),
+                ..SpanLook::default()
+            },
+        ];
+        let mention_look = std::num::NonZeroU32::new(1).unwrap();
+        let picture_look = std::num::NonZeroU32::new(2).unwrap();
+
+        // Every CJK character is 3 bytes (0..3, 3..6, 6..9, 9..12, 12..15, 15..18).
+        let line = "你好错布测试";
+        let spans: LineSpans = vec![
+            // Unsorted, mid-char start/end, strictly inside one char, and past len.
+            (
+                10..99,
+                SpanStyle {
+                    color: Some(accent),
+                    look: Some(picture_look),
+                    ..SpanStyle::default()
+                },
+            ),
+            (
+                4..5,
+                SpanStyle {
+                    look: Some(mention_look),
+                    ..SpanStyle::default()
+                },
+            ),
+            (
+                7..11,
+                SpanStyle {
+                    weight: Some(600),
+                    underline: true,
+                    look: Some(mention_look),
+                    ..SpanStyle::default()
+                },
+            ),
+        ];
+        let rich = styled_line(line, &spans, ink, 14., &font, &looks).expect("valid rich text");
+        for run in rich.runs() {
+            assert!(line.is_char_boundary(run.range.start), "{:?}", run.range);
+            assert!(line.is_char_boundary(run.range.end), "{:?}", run.range);
+            assert!(run.range.start < run.range.end, "{:?}", run.range);
+        }
+
+        // Also cover color-only spans with non-UTF-8 boundaries.
+        let color_only: LineSpans = vec![(1..5, accent.into()), (7..50, ink.into())];
+        let rich = styled_line(line, &color_only, ink, 14., &font, &[]).expect("color-only rich");
+        for run in rich.runs() {
+            assert!(line.is_char_boundary(run.range.start), "{:?}", run.range);
+            assert!(line.is_char_boundary(run.range.end), "{:?}", run.range);
+        }
+
+        // Picture span over U+FFFC with misaligned start/end.
+        let boxed = "错\u{fffc}布";
+        let box_spans: LineSpans = vec![(
+            1..boxed.len() - 1,
+            SpanStyle {
+                look: Some(picture_look),
+                ..SpanStyle::default()
+            },
+        )];
+        let rich = styled_line(boxed, &box_spans, ink, 14., &font, &looks).expect("boxed rich");
+        for run in rich.runs() {
+            assert!(boxed.is_char_boundary(run.range.start), "{:?}", run.range);
+            assert!(boxed.is_char_boundary(run.range.end), "{:?}", run.range);
+        }
+    }
+
+    /// Stale atom spans or highlighter spans whose byte offsets fall inside
+    /// multibyte UTF-8 characters clamp cleanly and never panic when shaping.
+    #[test]
+    fn atoms_and_highlighter_clamp_mid_char_offsets_on_multibyte_lines() {
+        let cache = Rc::new(LineCache::default());
+        let mention = cache.look(SpanLook {
+            lead: Some(8.),
+            ..SpanLook::default()
+        });
+        cache.set_atom_spans(Some(vec![
+            (
+                1..7,
+                SpanStyle {
+                    weight: Some(500),
+                    look: Some(mention),
+                    ..SpanStyle::default()
+                },
+            ),
+            (
+                20..26,
+                SpanStyle {
+                    weight: Some(500),
+                    look: Some(mention),
+                    ..SpanStyle::default()
+                },
+            ),
+        ]));
+        cache.set_highlighter(Some(Rc::new(|_: &str, state| {
+            (
+                vec![
+                    (2..8, SpanStyle::default().italic()),
+                    (11..99, SpanStyle::default().underline()),
+                ],
+                state,
+            )
+        })));
+        let text = "中文错字测试\n第二行错布结束";
+        let layout = laid(&cache, text);
+        for i in 0..layout.line_count() {
+            let line_text = layout.line_text(i);
+            let spans = cache.spans(&layout, i).expect("spans");
+            for (range, _) in spans.iter() {
+                assert!(line_text.is_char_boundary(range.start), "{range:?}");
+                assert!(line_text.is_char_boundary(range.end), "{range:?}");
+                assert!(range.start < range.end, "{range:?}");
+            }
+            let _ = layout.line(i);
+        }
+        let _ = layout.caret(0);
+        let _ = layout.caret(text.len());
+    }
+}
